@@ -16,10 +16,15 @@ export const GET: RequestHandler = async ({ url }) => {
 		// 1. If 'commit' and 'file' are provided, fetch the actual file diff at that commit hash
 		if (commitHash && file) {
 			try {
-				const diffOutput = runGit(projectPath, ['show', commitHash, '--', file], {
-					timeout: 1000,
-					maxBuffer: 1024 * 1024
-				});
+				const cleanFile = file.replace(/\\/g, '/');
+				const diffOutput = runGit(
+					projectPath,
+					['show', '--format=', '--strip-trailing-cr', '-U3', commitHash, '--', cleanFile],
+					{
+						timeout: 10000,
+						maxBuffer: 1024 * 1024
+					}
+				);
 				return json({ success: true, diff: diffOutput });
 			} catch {
 				return json({ success: false, error: 'Failed to fetch commit file diff' }, { status: 500 });
@@ -33,7 +38,7 @@ export const GET: RequestHandler = async ({ url }) => {
 				const showOutput = runGit(
 					projectPath,
 					['show', '--name-status', '--pretty=format:', commitHash],
-					{ timeout: 1000 }
+					{ timeout: 5000 }
 				);
 
 				const lines = showOutput.split('\n').filter((l) => l.trim() !== '');
@@ -70,7 +75,7 @@ export const GET: RequestHandler = async ({ url }) => {
 		const logOutput = runGit(
 			projectPath,
 			['log', '-n', '15', '--pretty=format:%h|%an|%ad|%s|%d', '--date=short'],
-			{ timeout: 1500 }
+			{ timeout: 5000 }
 		);
 
 		const lines = logOutput.split('\n').filter((l) => l.trim() !== '');

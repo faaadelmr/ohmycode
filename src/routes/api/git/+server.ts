@@ -315,7 +315,12 @@ export const GET: RequestHandler = async ({ url }) => {
 			branch: activeBranch,
 			suggestions,
 			stagedChanges,
-			recentCommits
+			recentCommits,
+			counts: {
+				staged: stagedChanges.length,
+				unstaged: suggestions.length,
+				total: stagedChanges.length + suggestions.length
+			}
 		});
 	} catch (error) {
 		return json({ success: false, error: (error as Error).message }, { status: 500 });

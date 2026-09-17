@@ -3,7 +3,7 @@ import type { RequestHandler } from './$types';
 import { getLogsRoot, getSettings } from '$lib/server/settings';
 import fs from 'fs';
 import path from 'path';
-import { getCurrentBranch, getLatestCommitField, readGitConfigValue } from '$lib/server/git';
+import { getCurrentBranch, getLatestCommitField, readGitConfigValue, getFileAtRef } from '$lib/server/git';
 
 /**
  * Derive the next sequential folder name for a given project.
@@ -46,17 +46,9 @@ function buildFolderName(projectLogsDir: string, title: string): string {
 	return `${paddedNum}. ${safeTitle}`;
 }
 
-function resolveSafeChildPath(root: string, relativeFile: string) {
-	const fullPath = path.resolve(root, relativeFile);
-	const relativePath = path.relative(root, fullPath);
-
-	if (relativePath.startsWith('..') || path.isAbsolute(relativePath)) return null;
-	return fullPath;
-}
-
 export const POST: RequestHandler = async ({ request }) => {
 	try {
-		const { task, projectPath } = await request.json();
+		const { task, projectPath, includeGitCommit } = await request.json();
 
 		if (!projectPath || !fs.existsSync(projectPath)) {
 			return json({ success: false, error: 'Valid project path is required' }, { status: 400 });
@@ -69,11 +61,14 @@ export const POST: RequestHandler = async ({ request }) => {
 		// ── Folder name: "01. TITLE" ──────────────────────────────────
 		const folderName = buildFolderName(projectLogsDir, task.title);
 		const targetDir = path.join(projectLogsDir, folderName);
-		const sourceFilesDir = path.join(targetDir, 'files');
-		const diffsDir = path.join(targetDir, 'diffs');
+		const oldFilesDir = path.join(targetDir, 'old_files');
+		const changesFilesDir = path.join(targetDir, 'changes_files');
 
-		if (!fs.existsSync(sourceFilesDir)) {
-			fs.mkdirSync(sourceFilesDir, { recursive: true });
+		if (!fs.existsSync(oldFilesDir)) {
+			fs.mkdirSync(oldFilesDir, { recursive: true });
+		}
+		if (!fs.existsSync(changesFilesDir)) {
+			fs.mkdirSync(changesFilesDir, { recursive: true });
 		}
 
 		// ── Always named readme.md ────────────────────────────────────
@@ -143,42 +138,76 @@ ${notesLines}
 
 		fs.writeFileSync(filePath, content, 'utf8');
 
-		// ── Copy impacted source files into files/ ────────────────────
-		const copiedFiles: string[] = [];
+		// ── Copy impacted source files into changes_files/ and old_files/ ──
+		const copiedChangesFiles: string[] = [];
+		const copiedOldFiles: string[] = [];
+
 		if (task.files && task.files.length > 0) {
 			for (const relativeFile of task.files) {
+				// 1. Save changes_files (working tree / current project state)
 				const srcPath = path.resolve(projectPath, relativeFile);
+				let currentContent: string | null = null;
 				if (fs.existsSync(srcPath)) {
-					const destPath = path.join(sourceFilesDir, relativeFile);
-					const destSubDir = path.dirname(destPath);
-					if (!fs.existsSync(destSubDir)) {
-						fs.mkdirSync(destSubDir, { recursive: true });
+					const destChangesPath = path.join(changesFilesDir, relativeFile);
+					const destChangesSubDir = path.dirname(destChangesPath);
+					if (!fs.existsSync(destChangesSubDir)) {
+						fs.mkdirSync(destChangesSubDir, { recursive: true });
 					}
 					try {
-						fs.copyFileSync(srcPath, destPath);
-						copiedFiles.push(relativeFile);
+						currentContent = fs.readFileSync(srcPath, 'utf8');
+						fs.writeFileSync(destChangesPath, currentContent, 'utf8');
+						copiedChangesFiles.push(relativeFile);
 					} catch (e) {
-						console.error(`Failed to copy file ${relativeFile}:`, e);
+						console.error(`Failed to copy changes file ${relativeFile}:`, e);
+					}
+				}
+
+				// 2. Save old_files (from Git tree before changes)
+				// If a commit was just made or already present, compare with HEAD~1.
+				const targetOldRef = (includeGitCommit || task.gitCommitHash) ? 'HEAD~1' : 'HEAD';
+				let oldContent = getFileAtRef(projectPath, targetOldRef, relativeFile);
+
+				// Safety: if oldContent equals currentContent (meaning changes were already committed into HEAD),
+				// automatically look back one commit further (HEAD~1).
+				if (oldContent !== null && currentContent !== null && oldContent === currentContent) {
+					const prevContent = getFileAtRef(projectPath, 'HEAD~1', relativeFile);
+					if (prevContent !== null) {
+						oldContent = prevContent;
+					}
+				}
+
+				if (oldContent !== null) {
+					const destOldPath = path.join(oldFilesDir, relativeFile);
+					const destOldSubDir = path.dirname(destOldPath);
+					if (!fs.existsSync(destOldSubDir)) {
+						fs.mkdirSync(destOldSubDir, { recursive: true });
+					}
+					try {
+						fs.writeFileSync(destOldPath, oldContent, 'utf8');
+						copiedOldFiles.push(relativeFile);
+					} catch (e) {
+						console.error(`Failed to write old file for ${relativeFile}:`, e);
 					}
 				}
 			}
-		}
 
-		const savedDiffs: string[] = [];
-		if (task.fileDiffs && typeof task.fileDiffs === 'object') {
-			for (const [relativeFile, diff] of Object.entries(task.fileDiffs)) {
-				if (typeof diff !== 'string' || !diff) continue;
-
-				const diffPath = resolveSafeChildPath(diffsDir, `${relativeFile}.diff`);
-				if (!diffPath) continue;
-
-				const diffSubDir = path.dirname(diffPath);
-				if (!fs.existsSync(diffSubDir)) {
-					fs.mkdirSync(diffSubDir, { recursive: true });
+			// Safety: Also save static .diff files if fileDiffs is available
+			if (task.fileDiffs && typeof task.fileDiffs === 'object') {
+				const diffsDir = path.join(targetDir, 'diffs');
+				for (const [diffFile, diffText] of Object.entries(task.fileDiffs)) {
+					if (typeof diffText === 'string' && diffText.trim()) {
+						const destDiffPath = path.join(diffsDir, `${diffFile}.diff`);
+						const destDiffSubDir = path.dirname(destDiffPath);
+						if (!fs.existsSync(destDiffSubDir)) {
+							fs.mkdirSync(destDiffSubDir, { recursive: true });
+						}
+						try {
+							fs.writeFileSync(destDiffPath, diffText, 'utf8');
+						} catch {
+							/* optional fallback */
+						}
+					}
 				}
-
-				fs.writeFileSync(diffPath, diff, 'utf8');
-				savedDiffs.push(relativeFile);
 			}
 		}
 
@@ -187,8 +216,8 @@ ${notesLines}
 			folderName,
 			filePath,
 			centralDir: targetDir,
-			copiedCount: copiedFiles.length,
-			diffCount: savedDiffs.length
+			copiedCount: copiedChangesFiles.length,
+			diffCount: Math.max(copiedChangesFiles.length, copiedOldFiles.length)
 		});
 	} catch (error) {
 		console.error('Save Log Error:', error);

@@ -18,18 +18,30 @@ export const GET: RequestHandler = async ({ url }) => {
 		const logsRoot = getLogsRoot();
 		const projectName = path.basename(projectPath);
 
+		const version = url.searchParams.get('version') || url.searchParams.get('type');
+
 		// ── Candidate paths to try, in priority order ─────────────────
 
 		const candidates: string[] = [];
 
-		// 1. New scheme: logFolder param  →  logs/<project>/<NN. Title>/files/<file>
+		// 1. logFolder param  →  logs/<project>/<NN. Title>/changes_files/<file>
 		if (logFolder && logFolder.trim()) {
 			// Sanitize: reject path traversal
 			const safe = logFolder.replace(/\.\./g, '').replace(/^[/\\]+/, '');
-			candidates.push(path.join(logsRoot, projectName, safe, 'files', relativeFile));
+			const baseFolder = path.join(logsRoot, projectName, safe);
+
+			if (version === 'old') {
+				candidates.push(path.join(baseFolder, 'old_files', relativeFile));
+				candidates.push(path.join(baseFolder, 'old files', relativeFile));
+			} else {
+				candidates.push(path.join(baseFolder, 'changes_files', relativeFile));
+				candidates.push(path.join(baseFolder, 'changes files', relativeFile));
+				candidates.push(path.join(baseFolder, 'files', relativeFile));
+				candidates.push(path.join(baseFolder, 'old_files', relativeFile));
+			}
 		}
 
-		// 2. Legacy scheme: createdAt  →  logs/<project>/<YYYYMMDD>/files/<file>
+		// 2. Legacy scheme: createdAt  →  logs/<project>/<YYYYMMDD>/<file>
 		if (createdAt) {
 			const date = new Date(Number(createdAt));
 			if (!isNaN(date.getTime())) {
@@ -37,7 +49,16 @@ export const GET: RequestHandler = async ({ url }) => {
 				const month = String(date.getMonth() + 1).padStart(2, '0');
 				const day = String(date.getDate()).padStart(2, '0');
 				const dateFolderName = `${year}${month}${day}`;
-				candidates.push(path.join(logsRoot, projectName, dateFolderName, 'files', relativeFile));
+				const baseFolder = path.join(logsRoot, projectName, dateFolderName);
+
+				if (version === 'old') {
+					candidates.push(path.join(baseFolder, 'old_files', relativeFile));
+					candidates.push(path.join(baseFolder, 'old files', relativeFile));
+				} else {
+					candidates.push(path.join(baseFolder, 'changes_files', relativeFile));
+					candidates.push(path.join(baseFolder, 'changes files', relativeFile));
+					candidates.push(path.join(baseFolder, 'files', relativeFile));
+				}
 			}
 		}
 

@@ -7,6 +7,7 @@
 	import { theme, themes } from '$lib/theme';
 	import CommitForm from './CommitForm.svelte';
 	import SettingsModal from './SettingsModal.svelte';
+	import FolderPickerModal from './FolderPickerModal.svelte';
 	import StatusBar from './StatusBar.svelte';
 	import ExcelGrid from './ExcelGrid.svelte';
 	import {
@@ -29,6 +30,9 @@
 	// Folder Browser State
 	let isSyncing = $state(false);
 	let isCommitting = $state(false);
+	let showFolderPickerModal = $state(false);
+	let folderPickerTarget = $state<'project' | 'clone-source' | 'clone-target'>('project');
+	let folderPickerTargetDir = $state('');
 
 	type GitChangeItem = {
 		id: string;
@@ -468,11 +472,12 @@
 		});
 	};
 
-	const downloadBackupFile = (task: DutyTask, file: string) => {
+	const downloadBackupFile = (task: DutyTask, file: string, version: 'changes' | 'old' = 'changes') => {
 		if (!task.projectPath && !projectPath) return;
 		const params = new URLSearchParams({
 			projectPath: task.projectPath || projectPath,
 			file,
+			version,
 			...(task.logFolderName
 				? { logFolder: task.logFolderName }
 				: { createdAt: String(task.createdAt) })
@@ -481,53 +486,79 @@
 	};
 
 	let openSavedDiffs = $state<Record<string, boolean>>({});
+	let loadingSavedDiffs = $state<Record<string, boolean>>({});
+	let savedDiffViewModes = $state<Record<string, 'unified' | 'split'>>({});
+	let copiedDiffKey = $state<string | null>(null);
 
 	const toggleSavedFileDiff = async (taskId: string, file: string) => {
 		const key = `${taskId}-${file}`;
 		openSavedDiffs[key] = !openSavedDiffs[key];
 
-		// Load saved or Git commit diffs on-demand so localStorage stays small.
-		if (openSavedDiffs[key] && taskId.length <= 10) {
-			const tab = openTabs.find((t) => t.id === `log-${taskId}`);
-			if (tab && tab.task && (!tab.task.fileDiffs || !tab.task.fileDiffs[file])) {
-				try {
-					const res = await fetch(
-						`/api/git/commits?path=${encodeURIComponent(projectPath)}&commit=${taskId}&file=${encodeURIComponent(file)}`
-					);
-					const data = await res.json();
-					if (data.success && data.diff) {
-						if (!tab.task.fileDiffs) tab.task.fileDiffs = {};
-						tab.task.fileDiffs[file] = data.diff;
-						openTabs = [...openTabs];
-					}
-				} catch (e) {
-					console.error('Failed to fetch commit file diff', e);
-				}
-			}
+		if (!openSavedDiffs[key]) return;
+
+		if (!savedDiffViewModes[key]) {
+			savedDiffViewModes[key] = 'unified';
 		}
 
-		if (openSavedDiffs[key] && taskId.length > 10) {
-			const tab = openTabs.find((t) => t.id === `log-${taskId}`);
-			if (tab && tab.task && (!tab.task.fileDiffs || !tab.task.fileDiffs[file])) {
-				try {
-					const params = new URLSearchParams({
-						projectPath: tab.task.projectPath || projectPath,
-						file,
-						...(tab.task.logFolderName
-							? { logFolder: tab.task.logFolderName }
-							: { createdAt: String(tab.task.createdAt) })
-					});
-					const res = await fetch(`/api/log/diff?${params}`);
-					const data = await res.json();
-					if (data.success && data.diff) {
-						if (!tab.task.fileDiffs) tab.task.fileDiffs = {};
-						tab.task.fileDiffs[file] = data.diff;
-						openTabs = [...openTabs];
-					}
-				} catch (e) {
-					console.error('Failed to fetch saved file diff', e);
+		const targetTask =
+			kanbanStore.tasks.find((t) => t.id === taskId) ||
+			openTabs.find((t) => t.id === `log-${taskId}`)?.task ||
+			gitCommits.find((c) => c.id === taskId);
+
+		if (
+			targetTask?.fileDiffs &&
+			targetTask.fileDiffs[file] &&
+			!targetTask.fileDiffs[file].startsWith('__')
+		) {
+			return;
+		}
+
+		loadingSavedDiffs[key] = true;
+
+		try {
+			// Git commit diff (for historical commits or commit hash id)
+			const isGitCommit = taskId.length <= 10 || Boolean(gitCommits.find((c) => c.id === taskId));
+			if (isGitCommit) {
+				const res = await fetch(
+					`/api/git/commits?path=${encodeURIComponent(projectPath)}&commit=${encodeURIComponent(taskId)}&file=${encodeURIComponent(file)}`
+				);
+				const data = await res.json();
+				if (targetTask) {
+					if (!targetTask.fileDiffs) targetTask.fileDiffs = {};
+					targetTask.fileDiffs[file] = data.success && data.diff ? data.diff : '__NO_CHANGES__';
+					openTabs = [...openTabs];
+					gitCommits = [...gitCommits];
+				}
+			} else {
+				// Duty task history log diff
+				const dutyTask = targetTask as DutyTask | undefined;
+				const params = new URLSearchParams({
+					projectPath: dutyTask?.projectPath || projectPath,
+					file,
+					...(dutyTask?.logFolderName
+						? { logFolder: dutyTask.logFolderName }
+						: { createdAt: String(dutyTask?.createdAt || '') }),
+					...(dutyTask?.gitCommitHash ? { commit: dutyTask.gitCommitHash } : {})
+				});
+				const res = await fetch(`/api/log/diff?${params}`);
+				const data = await res.json();
+				if (targetTask) {
+					if (!targetTask.fileDiffs) targetTask.fileDiffs = {};
+					targetTask.fileDiffs[file] = data.success && data.diff ? data.diff : '__NO_CHANGES__';
+					openTabs = [...openTabs];
+					gitCommits = [...gitCommits];
 				}
 			}
+		} catch (e) {
+			console.error('Failed to fetch saved file diff', e);
+			if (targetTask) {
+				if (!targetTask.fileDiffs) targetTask.fileDiffs = {};
+				targetTask.fileDiffs[file] = '__ERROR__';
+				openTabs = [...openTabs];
+				gitCommits = [...gitCommits];
+			}
+		} finally {
+			loadingSavedDiffs[key] = false;
 		}
 	};
 
@@ -535,12 +566,60 @@
 		return !!openSavedDiffs[`${taskId}-${file}`];
 	};
 
-	const hasSavedFileDiff = (task: DutyTask, file: string) => {
-		return Boolean(task.fileDiffs?.[file] || task.hasSavedDiffs || task.id?.length <= 10);
+	const isSavedFileDiffLoading = (taskId: string, file: string) => {
+		return !!loadingSavedDiffs[`${taskId}-${file}`];
 	};
 
-	const getSavedFileDiff = (task: DutyTask, file: string) => {
-		return task.fileDiffs?.[file] || '';
+	const getSavedDiffViewMode = (taskId: string, file: string): 'unified' | 'split' => {
+		return savedDiffViewModes[`${taskId}-${file}`] || 'unified';
+	};
+
+	const setSavedDiffViewMode = (taskId: string, file: string, mode: 'unified' | 'split') => {
+		savedDiffViewModes[`${taskId}-${file}`] = mode;
+	};
+
+	const copySavedDiff = async (key: string, diffText: string) => {
+		if (!diffText || diffText.startsWith('__')) return;
+		try {
+			await navigator.clipboard.writeText(diffText);
+			copiedDiffKey = key;
+			setTimeout(() => {
+				if (copiedDiffKey === key) copiedDiffKey = null;
+			}, 2000);
+		} catch (err) {
+			console.error('Failed to copy diff', err);
+		}
+	};
+
+	const hasSavedFileDiff = (task: DutyTask | GitCommit, file: string) => {
+		return Boolean(
+			task.fileDiffs?.[file] ||
+				('hasSavedDiffs' in task && task.hasSavedDiffs) ||
+				task.id?.length <= 10 ||
+				(task.files &&
+					task.files.some((f) => (typeof f === 'string' ? f === file : f.file === file)))
+		);
+	};
+
+	const getSavedFileDiff = (task: DutyTask | GitCommit, file: string) => {
+		const targetTask =
+			kanbanStore.tasks.find((t) => t.id === task.id) ||
+			openTabs.find((t) => t.id === `log-${task.id}`)?.task ||
+			gitCommits.find((c) => c.id === task.id) ||
+			task;
+		return (targetTask as { fileDiffs?: Record<string, string> }).fileDiffs?.[file] || '';
+	};
+
+	const getDiffStatCounts = (diff: string) => {
+		if (!diff || diff.startsWith('__')) return { additions: 0, deletions: 0 };
+		const lines = diff.split('\n');
+		let additions = 0;
+		let deletions = 0;
+		for (const line of lines) {
+			if (line.startsWith('+') && !line.startsWith('+++')) additions++;
+			else if (line.startsWith('-') && !line.startsWith('---')) deletions++;
+		}
+		return { additions, deletions };
 	};
 
 	// Derived lists of logged duties filtered by search query
@@ -597,7 +676,7 @@
 		localStorage.setItem('last-project-path', path);
 		addToRecentProjects(path);
 		setupWatcher(path);
-		syncWithGit();
+		syncWithGit(true);
 	};
 
 	let compareSaveTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -694,21 +773,27 @@
 		}, 10000);
 	};
 
-	const openFolderPicker = async (target: 'project' | 'clone-source' | 'clone-target') => {
-		try {
-			const res = await fetch('/api/git/picker/native');
-			const data = await res.json();
-			if (data.success && data.path) {
-				if (target === 'project') {
-					switchProject(data.path);
-				} else if (target === 'clone-source') {
-					cloneSourcePath = data.path;
-				} else if (target === 'clone-target') {
-					cloneTargetPath = data.path;
-				}
-			}
-		} catch (e) {
-			console.error('Failed to open native folder picker', e);
+	const openFolderPicker = (target: 'project' | 'clone-source' | 'clone-target') => {
+		folderPickerTarget = target;
+		if (target === 'project') folderPickerTargetDir = projectPath;
+		else if (target === 'clone-source') folderPickerTargetDir = cloneSourcePath;
+		else if (target === 'clone-target') folderPickerTargetDir = cloneTargetPath;
+		showFolderPickerModal = true;
+	};
+
+	const handleFolderPicked = (chosenPath: string) => {
+		showFolderPickerModal = false;
+		if (!chosenPath) return;
+
+		if (folderPickerTarget === 'project') {
+			switchProject(chosenPath);
+			const folderName = chosenPath.split(/[/\\]/).filter(Boolean).pop() || chosenPath;
+			successMessage = `Workspace loaded: ${folderName}`;
+			setTimeout(() => (successMessage = ''), 3000);
+		} else if (folderPickerTarget === 'clone-source') {
+			cloneSourcePath = chosenPath;
+		} else if (folderPickerTarget === 'clone-target') {
+			cloneTargetPath = chosenPath;
 		}
 	};
 
@@ -1090,8 +1175,14 @@
 	let refetchPending = false;
 	let syncDebounceTimeout: ReturnType<typeof setTimeout> | null = null;
 
-	const syncWithGit = async () => {
-		if (!projectPath.trim()) return;
+	const syncWithGit = async (isManual = false) => {
+		if (!projectPath.trim()) {
+			if (isManual) {
+				errorMessage = 'No project workspace selected';
+				setTimeout(() => (errorMessage = ''), 3000);
+			}
+			return;
+		}
 
 		// Concurrency request lock to prevent overlapping OS git commands
 		if (isSyncing) {
@@ -1100,6 +1191,10 @@
 		}
 
 		isSyncing = true;
+		if (isManual) {
+			errorMessage = '';
+		}
+
 		try {
 			const res = await fetch(`/api/git?path=${encodeURIComponent(projectPath)}`);
 			const data = await res.json();
@@ -1119,8 +1214,8 @@
 					});
 				};
 
-				suggestions = syncList(data.suggestions, suggestions);
-				stagedChanges = syncList(data.stagedChanges, stagedChanges);
+				suggestions = syncList(data.suggestions || [], suggestions);
+				stagedChanges = syncList(data.stagedChanges || [], stagedChanges);
 				if (data.branch) {
 					currentBranch = data.branch;
 				}
@@ -1139,15 +1234,36 @@
 						}
 					}
 				});
+
+				if (isManual) {
+					const stagedCount = data.stagedChanges?.length || 0;
+					const unstagedCount = data.suggestions?.length || 0;
+					const totalChanges = stagedCount + unstagedCount;
+					if (totalChanges > 0) {
+						successMessage = `Git synced: ${totalChanges} change${totalChanges > 1 ? 's' : ''} (${stagedCount} staged, ${unstagedCount} unstaged)`;
+					} else {
+						successMessage = 'Git synced: clean working tree';
+					}
+					setTimeout(() => (successMessage = ''), 3000);
+				}
+			} else {
+				if (isManual) {
+					errorMessage = `Git sync failed: ${data.error || 'Unknown error'}`;
+					setTimeout(() => (errorMessage = ''), 4000);
+				}
 			}
 		} catch (e) {
 			console.error('Failed to sync with git', e);
+			if (isManual) {
+				errorMessage = 'Failed to connect to Git sync service';
+				setTimeout(() => (errorMessage = ''), 4000);
+			}
 		} finally {
 			isSyncing = false;
 			// If a refetch request was queued during execution, trigger it now
 			if (refetchPending) {
 				refetchPending = false;
-				syncWithGit();
+				syncWithGit(false);
 			}
 		}
 	};
@@ -1175,6 +1291,8 @@
 		date?: string;
 		refs?: string;
 		files?: GitCommitFile[];
+		fileDiffs?: Record<string, string>;
+		createdAt?: number;
 	};
 
 	let gitCommits = $state<GitCommit[]>([]);
@@ -1306,20 +1424,33 @@
 
 	const buildDiffEditorRows = (diff: string) => {
 		const rows: DiffEditorRow[] = [];
-		const lines = diff.split('\n');
+		if (!diff || diff.startsWith('__')) return rows;
+		const lines = diff.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
 		let rowIndex = 0;
 
 		let oldLine = 0;
 		let newLine = 0;
+		let inHunk = false;
 
 		for (const line of lines) {
 			if (!line) continue;
-			if (line.startsWith('---') || line.startsWith('+++')) continue;
+			if (
+				line.startsWith('---') ||
+				line.startsWith('+++') ||
+				line.startsWith('diff ') ||
+				line.startsWith('index ') ||
+				line.startsWith('new file ') ||
+				line.startsWith('deleted file ') ||
+				line.startsWith('\\ No newline')
+			) {
+				continue;
+			}
 
 			if (line.startsWith('@@')) {
 				const match = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
 				if (!match) continue;
 
+				inHunk = true;
 				oldLine = Number(match[1]);
 				newLine = Number(match[2]);
 				rows.push({
@@ -1332,6 +1463,8 @@
 				});
 				continue;
 			}
+
+			if (!inHunk) continue;
 
 			const prefix = line[0];
 			const content = line.slice(1);
@@ -1477,218 +1610,6 @@
 		}
 	};
 
-	const inferConventionalType = (
-		items: GitChangeItem[]
-	): { type: string; scope: string; summary: string } => {
-		const files = items.map((s) => s.file.toLowerCase());
-		const types = items.map((s) => s.type.toLowerCase());
-
-		const isTest = files.some(
-			(f) => /\.(test|spec)\.[jt]sx?$/.test(f) || /\/(tests?|__tests?__)\//i.test(f)
-		);
-		const isDoc = files.some((f) => /\.(md|mdx|rst|txt)$/.test(f) || /\/docs?\//i.test(f));
-		const isCi = files.some(
-			(f) =>
-				/\/(\.github|\.circleci|\.gitlab)\//i.test(f) ||
-				/dockerfile/i.test(f) ||
-				/\.github\/workflows\//i.test(f)
-		);
-		const isBuild = files.some(
-			(f) =>
-				/(webpack|vite|rollup|esbuild|babel)\.config/.test(f) ||
-				/\.(npmrc|nvmrc)$/.test(f) ||
-				/^package\.json$/.test(f.split(/[/\\]/).pop() ?? '')
-		);
-		const isConfig = files.some(
-			(f) =>
-				/\.(yaml|yml|toml|env|ini|cfg)$/.test(f) ||
-				/(\.eslintrc|\.prettierrc|tsconfig|svelte\.config|tailwind\.config)/.test(f) ||
-				/^\./.test(f.split(/[/\\]/).pop() ?? '')
-		);
-		const isStyle = files.some((f) => /\.(css|scss|sass|less|styl)$/.test(f));
-		const isPerf = files.some((f) => /(perf|performance|optim|bench)/i.test(f));
-
-		const hasAdded = types.some((t) => t.includes('added') || t.includes('new'));
-		const hasDeleted = types.some((t) => t.includes('deleted'));
-		const hasModified = types.some((t) => t.includes('modified'));
-		const hasRenamed = types.some((t) => t.includes('renamed'));
-
-		const scope = (() => {
-			if (items.length === 1) {
-				const parts = items[0].file.split(/[/\\]/);
-				return parts.length > 1 ? parts[parts.length - 2] : '';
-			}
-			const allParts = items.map((s) => s.file.split(/[/\\]/).slice(0, -1));
-			const shortest = allParts.reduce((a, b) => (a.length <= b.length ? a : b));
-			let common = '';
-			for (let i = 0; i < shortest.length; i++) {
-				if (allParts.every((p) => p[i] === shortest[i])) common = shortest[i];
-				else break;
-			}
-			return common;
-		})();
-
-		let type: string;
-		if (isCi) type = 'ci';
-		else if (isBuild) type = 'build';
-		else if (isDoc) type = 'docs';
-		else if (isTest) type = 'test';
-		else if (isStyle) type = 'style';
-		else if (isPerf) type = 'perf';
-		else if (isConfig) type = 'chore';
-		else if (hasRenamed) type = 'refactor';
-		else if (hasAdded && !hasModified) type = 'feat';
-		else if (hasDeleted && !hasAdded && !hasModified) type = 'chore';
-		else if (hasModified) type = 'fix';
-		else type = 'chore';
-
-		const verb =
-			hasAdded && !hasModified
-				? 'add'
-				: hasDeleted && !hasAdded
-					? 'remove'
-					: hasRenamed
-						? 'rename'
-						: 'update';
-
-		const summary =
-			items.length === 1
-				? `${verb} ${items[0].file.split(/[/\\]/).pop()}`
-				: `${verb} ${items.length} files`;
-
-		return { type, scope, summary };
-	};
-
-	const generateSmartSummary = (items: GitChangeItem[]): string => {
-		if (items.length === 0) return '';
-
-		const files = items.map((s) => s.file);
-		const hasFile = (name: string) => files.some((f) => f.includes(name));
-
-		const hasTaskForm = hasFile('TaskForm.svelte');
-		const hasGitApi = hasFile('+server.ts') || hasFile('watch') || hasFile('api/git');
-		const hasKanbanColumn = hasFile('KanbanColumn.svelte');
-		const hasKanbanCard = hasFile('KanbanCard.svelte');
-		const hasKanbanStore = hasFile('kanban.svelte.ts');
-		const hasTheme = hasFile('theme.ts') || hasFile('layout.css') || hasFile('+layout.svelte');
-
-		// 1. TaskForm + Git API -> EXACTLY the user's requested example scenario!
-		if (hasTaskForm && hasGitApi) {
-			const isPerf = items.some(
-				(s) =>
-					s.diff &&
-					(s.diff.includes('debounce') ||
-						s.diff.includes('isSyncing') ||
-						s.diff.includes('limit') ||
-						s.diff.includes('threshold'))
-			);
-			if (isPerf) {
-				return 'perf: optimize TaskForm component and Git API endpoints to prevent lags on big projects.';
-			}
-			const isDiffViewer = items.some(
-				(s) =>
-					s.diff &&
-					(s.diff.includes('Saved Diff') ||
-						s.diff.includes('fileDiffs') ||
-						s.diff.includes('openSavedDiffs'))
-			);
-			if (isDiffViewer) {
-				return 'feat: implement TaskForm component and integrate inline Saved Diff Viewer for log audit history.';
-			}
-			const isRecentProjects = items.some(
-				(s) => s.diff && (s.diff.includes('recentProjects') || s.diff.includes('switchProject'))
-			);
-			if (isRecentProjects) {
-				return 'feat: implement TaskForm component and integrate Recent Projects workspace switcher in Explorer.';
-			}
-			return 'feat: implement TaskForm component and initialize Git watcher API route for project synchronization.';
-		}
-
-		// 2. Just TaskForm
-		if (hasTaskForm) {
-			const isPerf = items.some(
-				(s) =>
-					s.diff &&
-					(s.diff.includes('debounce') ||
-						s.diff.includes('isSyncing') ||
-						s.diff.includes('limit') ||
-						s.diff.includes('threshold'))
-			);
-			if (isPerf) {
-				return 'perf: optimize TaskForm UI reactivity and reduce DOM rendering lag for massive repositories.';
-			}
-			const isDiffViewer = items.some(
-				(s) =>
-					s.diff &&
-					(s.diff.includes('Saved Diff') ||
-						s.diff.includes('fileDiffs') ||
-						s.diff.includes('openSavedDiffs'))
-			);
-			if (isDiffViewer) {
-				return 'feat: implement inline Saved Diff Viewer inside log history audits for precise code reviews.';
-			}
-			const isRecentProjects = items.some(
-				(s) => s.diff && (s.diff.includes('recentProjects') || s.diff.includes('switchProject'))
-			);
-			if (isRecentProjects) {
-				return 'feat: implement Recent Projects list in Explorer for rapid workspace hot-swapping.';
-			}
-			return 'feat: implement TaskForm component and enhance VS Code-inspired Source Control user interface.';
-		}
-
-		// 3. Just Git API / Server
-		if (hasGitApi) {
-			const isPerf = items.some(
-				(s) =>
-					s.diff &&
-					(s.diff.includes('debounce') ||
-						s.diff.includes('limit') ||
-						s.diff.includes('threshold') ||
-						s.diff.includes('depth'))
-			);
-			if (isPerf) {
-				return 'perf: optimize Git API query execution with directory limits and size filters for large workspaces.';
-			}
-			return 'feat: initialize Git watcher SSE API route and file diff status sync for project updates.';
-		}
-
-		// 4. Kanban Store
-		if (hasKanbanStore) {
-			return 'refactor: optimize Kanban store state machine and localStorage sync utilizing Svelte 5 Runes.';
-		}
-
-		// 5. Theme
-		if (hasTheme) {
-			return 'style: integrate cohesive DaisyUI color themes and refine layout viewport responsive sizes.';
-		}
-
-		// 6. Column / Cards
-		if (hasKanbanColumn || hasKanbanCard) {
-			return 'feat: implement drag-and-drop Kanban card UI components for interactive task columns.';
-		}
-
-		// Fallback to beautiful, natural generic generation
-		const first = items[0];
-		const basename = first.file.split(/[/\\]/).pop() || first.file;
-		const { type } = inferConventionalType(items);
-		const verb =
-			type === 'feat'
-				? 'implement'
-				: type === 'fix'
-					? 'resolve issue in'
-					: type === 'refactor'
-						? 'refactor'
-						: type === 'style'
-							? 'refine style of'
-							: 'update';
-
-		if (items.length === 1) {
-			return `${type}: ${verb} ${basename} module and sync changes with workspace.`;
-		} else {
-			return `${type}: ${verb} ${items.length} files including ${basename} to refine workspace logic.`;
-		}
-	};
-
 	const updateFormFromSelected = () => {
 		const selectedUnstaged = suggestions.filter((s) => s.selected);
 		const selectedStaged = stagedChanges.filter((s) => s.selected);
@@ -1700,8 +1621,6 @@
 			return;
 		}
 
-		// Automatically suggest smart, highly descriptive, context-aware summary header
-		title = generateSmartSummary(selected);
 		// Description field (internal) and UI Description textarea (bound to notes) are no longer filled automatically
 		description = '';
 		notes = '';
@@ -2442,7 +2361,7 @@
 							</button>
 
 							<button
-								onclick={syncWithGit}
+								onclick={() => syncWithGit(true)}
 								class="btn btn-square text-base-content/60 btn-ghost btn-xs hover:text-base-content"
 								disabled={isSyncing}
 								title="Refresh Git Status"
@@ -2811,7 +2730,7 @@
 
 							<button
 								onclick={() => openFolderPicker('project')}
-								class="btn w-full gap-1.5 rounded-lg text-xs font-bold tracking-wider uppercase btn-sm btn-primary"
+								class="btn w-full gap-1.5 rounded-lg text-xs font-bold tracking-wider uppercase btn-sm btn-primary shadow-sm"
 							>
 								<svg
 									xmlns="http://www.w3.org/2000/svg"
@@ -2821,11 +2740,12 @@
 									fill="none"
 									stroke="currentColor"
 									stroke-width="2.5"
-									><path
-										d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"
-									></path></svg
 								>
-								Pick Folder
+									<path
+										d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"
+									></path>
+								</svg>
+								<span>Browse / Pick Folder</span>
 							</button>
 
 							<!-- RECENT PROJECTS LIST switcher -->
@@ -3546,9 +3466,22 @@
 								{/if}
 								<button
 									onclick={() => openFolderPicker('project')}
-									class="btn rounded-xl text-[10px] font-bold tracking-wider uppercase transition-all btn-sm btn-primary"
+									class="btn rounded-xl text-[10px] font-bold tracking-wider uppercase transition-all btn-sm btn-primary shadow-md"
 								>
-									Pick Workspace Folder
+									<svg
+										xmlns="http://www.w3.org/2000/svg"
+										width="12"
+										height="12"
+										viewBox="0 0 24 24"
+										fill="none"
+										stroke="currentColor"
+										stroke-width="2.5"
+									>
+										<path
+											d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"
+										></path>
+									</svg>
+									Browse Workspace Folder
 								</button>
 							</div>
 						</div>
@@ -3944,20 +3877,350 @@
 																	Modified Files
 																</p>
 																{#each commit.files as f (f.file)}
-																	<div
-																		class="flex items-center justify-between gap-4 rounded-lg border border-base-content/5 bg-base-200/50 px-2.5 py-1.5 font-mono text-[10px] transition-all hover:bg-base-200"
-																	>
-																		<span class="truncate text-base-content/95">{f.file}</span>
-																		<span
-																			class="badge scale-90 border-transparent badge-xs font-bold {f.type ===
-																			'Added'
-																				? 'bg-success/20 text-success'
-																				: f.type === 'Deleted'
-																					? 'bg-error/20 text-error'
-																					: 'bg-warning/20 text-warning'}"
+																	<div class="flex flex-col gap-1">
+																		<div
+																			class="flex items-center justify-between gap-4 rounded-lg border border-base-content/5 bg-base-200/50 px-2.5 py-1.5 font-mono text-[10px] transition-all hover:bg-base-200"
 																		>
-																			{f.status || 'M'}
-																		</span>
+																			<div class="flex min-w-0 items-center gap-2">
+																				<span
+																					class="badge scale-90 border-transparent badge-xs font-bold {f.type ===
+																					'Added'
+																						? 'bg-success/20 text-success'
+																						: f.type === 'Deleted'
+																							? 'bg-error/20 text-error'
+																							: 'bg-warning/20 text-warning'}"
+																				>
+																					{f.status || 'M'}
+																				</span>
+																				<span class="truncate text-base-content/95" title={f.file}>{f.file}</span>
+																			</div>
+																			<button
+																				type="button"
+																				onclick={(e) => {
+																					e.stopPropagation();
+																					toggleSavedFileDiff(commit.id, f.file);
+																				}}
+																				class="btn btn-xs {isSavedFileDiffOpen(commit.id, f.file)
+																					? 'btn-primary'
+																					: 'border-base-content/15 btn-outline'} rounded-md text-[10px] font-bold tracking-wider uppercase"
+																			>
+																				{#if isSavedFileDiffLoading(commit.id, f.file)}
+																					<span class="loading loading-spinner loading-xs"></span>
+																				{/if}
+																				{isSavedFileDiffOpen(commit.id, f.file) ? 'Hide Diff' : 'View Diff'}
+																			</button>
+																		</div>
+
+																		<!-- Expandable inline code-diff view of what has changed in this Git commit -->
+																		{#if isSavedFileDiffOpen(commit.id, f.file)}
+																			{@const diffKey = `${commit.id}-${f.file}`}
+																			{@const safeId = diffKey.replace(/[^a-zA-Z0-9_-]/g, '_')}
+																			{@const diffContent = getSavedFileDiff(commit, f.file)}
+																			{@const viewMode = getSavedDiffViewMode(commit.id, f.file)}
+																			{@const diffStats = getDiffStatCounts(diffContent)}
+																			{@const diffRows = buildDiffEditorRows(diffContent)}
+
+																			<div
+																				class="mt-1 overflow-hidden rounded-xl border border-white/10 bg-[#181818] text-left text-white shadow-xl"
+																			>
+																				<!-- Diff Top Header / Toolbar -->
+																				<div
+																					class="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-[#21252b] px-3 py-1.5 select-none"
+																				>
+																					<div class="flex items-center gap-2">
+																						<span
+																							class="badge badge-xs border-primary/30 bg-primary/20 font-mono text-[9px] font-bold text-primary"
+																						>
+																							DIFF
+																						</span>
+																						<span
+																							class="max-w-[200px] truncate font-mono text-[10px] font-semibold text-[#abb2bf]"
+																							title={f.file}
+																						>
+																							{f.file}
+																						</span>
+
+																						{#if !isSavedFileDiffLoading(commit.id, f.file) && diffContent && !diffContent.startsWith('__')}
+																							<div class="flex items-center gap-1 font-mono text-[9px] font-bold">
+																								<span class="rounded bg-success/20 px-1 py-0.5 text-success">
+																									+{diffStats.additions}
+																								</span>
+																								<span class="rounded bg-error/20 px-1 py-0.5 text-error">
+																									-{diffStats.deletions}
+																								</span>
+																							</div>
+																						{/if}
+																					</div>
+
+																					<div class="flex items-center gap-1">
+																						{#if !isSavedFileDiffLoading(commit.id, f.file) && diffRows.length > 0}
+																							<div class="join rounded border border-white/10 bg-black/40 p-0.5">
+																								<button
+																									onclick={(e) => {
+																										e.stopPropagation();
+																										setSavedDiffViewMode(commit.id, f.file, 'unified');
+																									}}
+																									class="join-item btn h-5 min-h-0 px-1.5 text-[9px] font-bold uppercase transition-all {viewMode === 'unified'
+																										? 'bg-primary text-primary-content shadow-sm'
+																										: 'text-white/60 hover:text-white btn-ghost'}"
+																								>
+																									Unified
+																								</button>
+																								<button
+																									onclick={(e) => {
+																										e.stopPropagation();
+																										setSavedDiffViewMode(commit.id, f.file, 'split');
+																									}}
+																									class="join-item btn h-5 min-h-0 px-1.5 text-[9px] font-bold uppercase transition-all {viewMode === 'split'
+																										? 'bg-primary text-primary-content shadow-sm'
+																										: 'text-white/60 hover:text-white btn-ghost'}"
+																								>
+																									Split
+																								</button>
+																							</div>
+
+																							<button
+																								onclick={(e) => {
+																									e.stopPropagation();
+																									copySavedDiff(diffKey, diffContent);
+																								}}
+																								class="btn h-5 min-h-0 rounded border border-white/10 px-1.5 text-[9px] font-bold text-white/80 hover:bg-white/10 btn-ghost"
+																							>
+																								{copiedDiffKey === diffKey ? '✓ Copied' : 'Copy'}
+																							</button>
+																						{/if}
+
+																						<button
+																							onclick={(e) => {
+																								e.stopPropagation();
+																								toggleSavedFileDiff(commit.id, f.file);
+																							}}
+																							class="btn btn-circle h-5 w-5 min-h-0 text-white/50 hover:bg-white/10 hover:text-white btn-ghost"
+																						>
+																							✕
+																						</button>
+																					</div>
+																				</div>
+
+																				<!-- Body Area -->
+																				{#if isSavedFileDiffLoading(commit.id, f.file)}
+																					<div
+																						class="flex items-center justify-center gap-2 py-8 font-mono text-xs text-base-content/60"
+																					>
+																						<span class="loading loading-spinner loading-xs text-primary"></span>
+																						<span>Calculating diff...</span>
+																					</div>
+																				{:else if diffContent === '__NO_CHANGES__' || (!diffContent && !isSavedFileDiffLoading(commit.id, f.file))}
+																					<div class="flex flex-col items-center justify-center gap-1.5 py-6 text-center text-white/70">
+																						<div
+																							class="flex h-6 w-6 items-center justify-center rounded-full bg-success/20 text-success text-xs"
+																						>
+																							✓
+																						</div>
+																						<span class="font-mono text-[11px] font-semibold text-white/90">
+																							Files are identical
+																						</span>
+																						<span class="text-[10px] text-white/40">
+																							No modifications detected for this file in commit.
+																						</span>
+																					</div>
+																				{:else if diffContent === '__ERROR__'}
+																					<div class="flex flex-col items-center justify-center gap-1 py-6 text-center text-error">
+																						<span class="font-mono text-xs font-semibold">Failed to load diff</span>
+																						<span class="text-[10px] opacity-70">
+																							Could not compute diff for this commit file.
+																						</span>
+																					</div>
+																				{:else if diffRows.length > 0}
+																					{#if viewMode === 'split'}
+																						<div
+																							class="flex h-[35vh] max-h-[400px] w-full overflow-hidden font-mono text-[11px] leading-relaxed select-text"
+																						>
+																							<div
+																								id="git-diff-left-{safeId}"
+																								class="vscode-scrollbar h-full min-w-0 flex-1 overflow-auto bg-[#181818] p-2"
+																								onscroll={(e) => handleScroll(e, `git-diff-right-${safeId}`)}
+																							>
+																								<div
+																									class="sticky top-0 z-10 -mx-2 -mt-2 mb-1.5 border-b border-white/5 bg-[#1e1e1e] px-2 py-0.5 text-[8px] font-bold text-white/40 uppercase"
+																								>
+																									Baseline (HEAD~1)
+																								</div>
+																								{#each diffRows as row (row.key)}
+																									<div
+																										class="flex min-h-4.5 items-center border-b border-white/5 transition-colors hover:bg-white/5"
+																									>
+																										{#if row.kind === 'hunk'}
+																											<div
+																												class="w-full bg-[#21252b] px-2 py-0.5 font-semibold text-[#5c6370] select-none text-[9px]"
+																											>
+																												{row.content}
+																											</div>
+																										{:else if row.kind === 'remove'}
+																											<div
+																												class="flex h-full w-full items-center bg-[#3a1d1d] px-2 text-[#ff8080]"
+																											>
+																												<span
+																													class="w-8 shrink-0 pr-1 text-right font-mono text-[9px] opacity-30 select-none"
+																													>{row.oldNumber}</span
+																												>
+																												<span class="shrink-0 pr-1.5 opacity-40 select-none">-</span>
+																												<span class="w-full whitespace-pre font-mono"
+																													>{@html renderLineContent(row.content)}</span
+																												>
+																											</div>
+																										{:else if row.kind === 'add'}
+																											<div
+																												class="h-full w-full opacity-25 select-none"
+																												style="background-image: repeating-linear-gradient(45deg, transparent, transparent 5px, rgba(255,255,255,0.03) 5px, rgba(255,255,255,0.03) 10px); min-height: 18px;"
+																											></div>
+																										{:else}
+																											<div
+																												class="flex h-full w-full items-center bg-transparent px-2 opacity-70"
+																											>
+																												<span
+																													class="w-8 shrink-0 pr-1 text-right font-mono text-[9px] opacity-20 select-none"
+																													>{row.oldNumber}</span
+																												>
+																												<span class="w-2.5 shrink-0 select-none"></span>
+																												<span class="w-full whitespace-pre font-mono"
+																													>{@html renderLineContent(row.content)}</span
+																												>
+																											</div>
+																										{/if}
+																									</div>
+																								{/each}
+																							</div>
+
+																							<div class="h-full w-1 shrink-0 border-x border-white/10 bg-black/40"></div>
+
+																							<div
+																								id="git-diff-right-{safeId}"
+																								class="vscode-scrollbar h-full min-w-0 flex-1 overflow-auto bg-[#181818] p-2"
+																								onscroll={(e) => handleScroll(e, `git-diff-left-${safeId}`)}
+																							>
+																								<div
+																									class="sticky top-0 z-10 -mx-2 -mt-2 mb-1.5 border-b border-white/5 bg-[#1e1e1e] px-2 py-0.5 text-[8px] font-bold text-white/40 uppercase"
+																								>
+																									Commit ({commit.id.slice(0, 7)})
+																								</div>
+																								{#each diffRows as row (row.key)}
+																									<div
+																										class="flex min-h-4.5 items-center border-b border-white/5 transition-colors hover:bg-white/5"
+																									>
+																										{#if row.kind === 'hunk'}
+																											<div
+																												class="w-full bg-[#21252b] px-2 py-0.5 font-semibold text-[#5c6370] select-none text-[9px]"
+																											>
+																												{row.content}
+																											</div>
+																										{:else if row.kind === 'add'}
+																											<div
+																												class="flex h-full w-full items-center bg-[#1b2f1c] px-2 text-[#80ff80]"
+																											>
+																												<span
+																													class="w-8 shrink-0 pr-1 text-right font-mono text-[9px] opacity-30 select-none"
+																													>{row.newNumber}</span
+																												>
+																												<span class="shrink-0 pr-1.5 opacity-40 select-none">+</span>
+																												<span class="w-full whitespace-pre font-mono"
+																													>{@html renderLineContent(row.content)}</span
+																												>
+																											</div>
+																										{:else if row.kind === 'remove'}
+																											<div
+																												class="h-full w-full opacity-25 select-none"
+																												style="background-image: repeating-linear-gradient(45deg, transparent, transparent 5px, rgba(255,255,255,0.03) 5px, rgba(255,255,255,0.03) 10px); min-height: 18px;"
+																											></div>
+																										{:else}
+																											<div
+																												class="flex h-full w-full items-center bg-transparent px-2 opacity-70"
+																											>
+																												<span
+																													class="w-8 shrink-0 pr-1 text-right font-mono text-[9px] opacity-20 select-none"
+																													>{row.newNumber}</span
+																												>
+																												<span class="w-2.5 shrink-0 select-none"></span>
+																												<span class="w-full whitespace-pre font-mono"
+																													>{@html renderLineContent(row.content)}</span
+																												>
+																											</div>
+																										{/if}
+																									</div>
+																								{/each}
+																							</div>
+																						</div>
+																					{:else}
+																						<div
+																							class="vscode-scrollbar max-h-[40vh] overflow-x-auto p-2 font-mono text-[11px] leading-relaxed select-text"
+																						>
+																							{#each diffRows as row (row.key)}
+																								<div
+																									class="flex min-h-4.5 border-b border-white/5 transition-colors hover:bg-white/5"
+																								>
+																									{#if row.kind === 'hunk'}
+																										<div
+																											class="w-full bg-[#21252b] px-2 py-0.5 font-mono text-[9px] font-semibold text-[#61afef]/80 select-none"
+																										>
+																											{row.content}
+																										</div>
+																									{:else if row.kind === 'remove'}
+																										<div
+																											class="flex w-full items-center bg-[#3a1d1d] py-0.5 text-[#ff8080]"
+																										>
+																											<span
+																												class="w-8 shrink-0 pr-1.5 text-right font-mono text-[9px] opacity-30 select-none"
+																												>{row.oldNumber}</span
+																											>
+																											<span class="w-8 shrink-0 font-mono text-[9px]"></span>
+																											<span class="pr-1.5 font-mono opacity-40 select-none">-</span>
+																											<span class="font-mono whitespace-pre"
+																												>{@html renderLineContent(row.content)}</span
+																											>
+																										</div>
+																									{:else if row.kind === 'add'}
+																										<div
+																											class="flex w-full items-center bg-[#1b2f1c] py-0.5 text-[#80ff80]"
+																										>
+																											<span class="w-8 shrink-0 font-mono text-[9px]"></span>
+																											<span
+																												class="w-8 shrink-0 pr-1.5 text-right font-mono text-[9px] opacity-30 select-none"
+																												>{row.newNumber}</span
+																											>
+																											<span class="pr-1.5 font-mono opacity-40 select-none">+</span>
+																											<span class="font-mono whitespace-pre"
+																												>{@html renderLineContent(row.content)}</span
+																											>
+																										</div>
+																									{:else}
+																										<div
+																											class="flex w-full items-center bg-transparent py-0.5 opacity-65"
+																										>
+																											<span
+																												class="w-8 shrink-0 pr-1.5 text-right font-mono text-[9px] opacity-20 select-none"
+																												>{row.oldNumber}</span
+																											>
+																											<span
+																												class="w-8 shrink-0 pr-1.5 text-right font-mono text-[9px] opacity-20 select-none"
+																												>{row.newNumber}</span
+																											>
+																											<span class="w-2.5 shrink-0 font-mono text-[9px]"></span>
+																											<span class="font-mono whitespace-pre"
+																												>{@html renderLineContent(row.content)}</span
+																											>
+																										</div>
+																									{/if}
+																								</div>
+																							{/each}
+																						</div>
+																					{/if}
+																				{:else}
+																					<div class="p-3 font-mono text-xs whitespace-pre opacity-50">
+																						{diffContent}
+																					</div>
+																				{/if}
+																			</div>
+																		{/if}
 																	</div>
 																{/each}
 															</div>
@@ -4053,6 +4316,18 @@
 													</div>
 
 													<div class="flex items-center gap-2">
+														<!-- Open full log audit button -->
+														<button
+															onclick={(e) => {
+																e.stopPropagation();
+																openLogTab(task);
+															}}
+															class="btn btn-xs btn-primary rounded-md px-2 text-[10px] font-bold tracking-wider uppercase shadow-sm"
+															title="Open full Log Audit tab"
+														>
+															Open Audit ↗
+														</button>
+
 														<!-- Backups count badge -->
 														<span
 															class="badge gap-1 border-base-content/10 bg-base-100 px-2 py-1 badge-sm font-semibold opacity-75"
@@ -4157,26 +4432,389 @@
 														transition:slide
 													>
 														{#if task.files && task.files.length > 0}
-															<div class="flex flex-col gap-1">
-																<p
-																	class="font-mono text-[9px] tracking-widest uppercase opacity-45"
-																>
-																	Backup Files
-																</p>
+															<div class="flex flex-col gap-2">
+																<div class="flex items-center justify-between">
+																	<p
+																		class="font-mono text-[9px] tracking-widest uppercase opacity-45"
+																	>
+																		Backup Files & Changes
+																	</p>
+																	<button
+																		onclick={(e) => {
+																			e.stopPropagation();
+																			openLogTab(task);
+																		}}
+																		class="text-[10px] font-bold text-primary hover:underline"
+																	>
+																		Open Full Audit Tab ↗
+																	</button>
+																</div>
+
 																{#each task.files as file (file)}
 																	<div
-																		class="flex items-center justify-between gap-4 rounded-lg border border-base-content/5 bg-base-200/50 px-2.5 py-1 font-mono text-[10px] transition-all hover:bg-base-200"
+																		class="flex flex-col gap-2 rounded-xl border border-base-content/10 bg-base-200/50 p-2.5 transition-all"
 																	>
-																		<span class="truncate text-base-content/95">{file}</span>
-																		<button
-																			onclick={(e) => {
-																				e.stopPropagation();
-																				downloadBackupFile(task, file);
-																			}}
-																			class="btn rounded-md font-bold text-primary btn-ghost btn-xs hover:bg-primary/10"
-																		>
-																			Download
-																		</button>
+																		<div class="flex flex-wrap items-center justify-between gap-2">
+																			<div class="flex flex-col min-w-0">
+																				<span class="truncate font-mono text-xs font-semibold text-base-content/95"
+																					>{file.split(/[/\\]/).pop()}</span
+																				>
+																				<span class="truncate font-mono text-[9px] opacity-40">{file}</span>
+																			</div>
+
+																			<div class="flex items-center gap-1.5 shrink-0">
+																				<!-- View Diff Button -->
+																				<button
+																					onclick={(e) => {
+																						e.stopPropagation();
+																						toggleSavedFileDiff(task.id, file);
+																					}}
+																					class="btn btn-xs {isSavedFileDiffOpen(task.id, file)
+																						? 'btn-primary'
+																						: 'border-base-content/15 btn-outline'} rounded-md text-[10px] font-bold tracking-wider uppercase"
+																				>
+																					{#if isSavedFileDiffLoading(task.id, file)}
+																						<span class="loading loading-spinner loading-xs"></span>
+																					{/if}
+																					{isSavedFileDiffOpen(task.id, file) ? 'Hide Diff' : 'View Diff'}
+																				</button>
+
+																				<!-- Download buttons -->
+																				<div class="flex items-center gap-1">
+																					<button
+																						onclick={(e) => {
+																							e.stopPropagation();
+																							downloadBackupFile(task, file, 'old');
+																						}}
+																						class="btn rounded-md text-[10px] font-bold tracking-wider uppercase btn-ghost btn-xs border border-base-content/10"
+																						title="Download Old Version"
+																					>
+																						Old
+																					</button>
+																					<button
+																						onclick={(e) => {
+																							e.stopPropagation();
+																							downloadBackupFile(task, file, 'changes');
+																						}}
+																						class="btn rounded-md text-[10px] font-bold tracking-wider uppercase btn-outline btn-xs"
+																						title="Download Changes Version"
+																					>
+																						Changes
+																					</button>
+																				</div>
+																			</div>
+																		</div>
+
+																		<!-- Expandable inline code-diff view of what has changed -->
+																		{#if isSavedFileDiffOpen(task.id, file)}
+																			{@const diffKey = `${task.id}-${file}`}
+																			{@const safeId = diffKey.replace(/[^a-zA-Z0-9_-]/g, '_')}
+																			{@const diffContent = getSavedFileDiff(task, file)}
+																			{@const viewMode = getSavedDiffViewMode(task.id, file)}
+																			{@const diffStats = getDiffStatCounts(diffContent)}
+																			{@const diffRows = buildDiffEditorRows(diffContent)}
+
+																			<div
+																				class="mt-1 overflow-hidden rounded-xl border border-white/10 bg-[#181818] text-left text-white shadow-xl"
+																			>
+																				<!-- Diff Top Header / Toolbar -->
+																				<div
+																					class="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-[#21252b] px-3 py-1.5 select-none"
+																				>
+																					<div class="flex items-center gap-2">
+																						<span
+																							class="badge badge-xs border-primary/30 bg-primary/20 font-mono text-[9px] font-bold text-primary"
+																						>
+																							DIFF
+																						</span>
+																						<span
+																							class="max-w-[200px] truncate font-mono text-[10px] font-semibold text-[#abb2bf]"
+																							title={file}
+																						>
+																							{file}
+																						</span>
+
+																						{#if !isSavedFileDiffLoading(task.id, file) && diffContent && !diffContent.startsWith('__')}
+																							<div class="flex items-center gap-1 font-mono text-[9px] font-bold">
+																								<span class="rounded bg-success/20 px-1 py-0.5 text-success">
+																									+{diffStats.additions}
+																								</span>
+																								<span class="rounded bg-error/20 px-1 py-0.5 text-error">
+																									-{diffStats.deletions}
+																								</span>
+																							</div>
+																						{/if}
+																					</div>
+
+																					<div class="flex items-center gap-1">
+																						{#if !isSavedFileDiffLoading(task.id, file) && diffRows.length > 0}
+																							<div class="join rounded border border-white/10 bg-black/40 p-0.5">
+																								<button
+																									onclick={(e) => {
+																										e.stopPropagation();
+																										setSavedDiffViewMode(task.id, file, 'unified');
+																									}}
+																									class="join-item btn h-5 min-h-0 px-1.5 text-[9px] font-bold uppercase transition-all {viewMode === 'unified'
+																										? 'bg-primary text-primary-content shadow-sm'
+																										: 'text-white/60 hover:text-white btn-ghost'}"
+																								>
+																									Unified
+																								</button>
+																								<button
+																									onclick={(e) => {
+																										e.stopPropagation();
+																										setSavedDiffViewMode(task.id, file, 'split');
+																									}}
+																									class="join-item btn h-5 min-h-0 px-1.5 text-[9px] font-bold uppercase transition-all {viewMode === 'split'
+																										? 'bg-primary text-primary-content shadow-sm'
+																										: 'text-white/60 hover:text-white btn-ghost'}"
+																								>
+																									Split
+																								</button>
+																							</div>
+
+																							<button
+																								onclick={(e) => {
+																									e.stopPropagation();
+																									copySavedDiff(diffKey, diffContent);
+																								}}
+																								class="btn h-5 min-h-0 rounded border border-white/10 px-1.5 text-[9px] font-bold text-white/80 hover:bg-white/10 btn-ghost"
+																							>
+																								{copiedDiffKey === diffKey ? '✓ Copied' : 'Copy'}
+																							</button>
+																						{/if}
+
+																						<button
+																							onclick={(e) => {
+																								e.stopPropagation();
+																								toggleSavedFileDiff(task.id, file);
+																							}}
+																							class="btn btn-circle h-5 w-5 min-h-0 text-white/50 hover:bg-white/10 hover:text-white btn-ghost"
+																						>
+																							✕
+																						</button>
+																					</div>
+																				</div>
+
+																				<!-- Body Area -->
+																				{#if isSavedFileDiffLoading(task.id, file)}
+																					<div
+																						class="flex items-center justify-center gap-2 py-8 font-mono text-xs text-base-content/60"
+																					>
+																						<span class="loading loading-spinner loading-xs text-primary"></span>
+																						<span>Calculating diff...</span>
+																					</div>
+																				{:else if diffContent === '__NO_CHANGES__' || (!diffContent && !isSavedFileDiffLoading(task.id, file))}
+																					<div class="flex flex-col items-center justify-center gap-1.5 py-6 text-center text-white/70">
+																						<div
+																							class="flex h-6 w-6 items-center justify-center rounded-full bg-success/20 text-success text-xs"
+																						>
+																							✓
+																						</div>
+																						<span class="font-mono text-[11px] font-semibold text-white/90">
+																							Files are identical
+																						</span>
+																						<span class="text-[10px] text-white/40">
+																							No modifications detected between the old and changes backup versions.
+																						</span>
+																					</div>
+																				{:else if diffContent === '__ERROR__'}
+																					<div class="flex flex-col items-center justify-center gap-1 py-6 text-center text-error">
+																						<span class="font-mono text-xs font-semibold">Failed to load diff</span>
+																						<span class="text-[10px] opacity-70">
+																							Could not compute diff for this backup file.
+																						</span>
+																					</div>
+																				{:else if diffRows.length > 0}
+																					{#if viewMode === 'split'}
+																						<div
+																							class="flex h-[35vh] max-h-[400px] w-full overflow-hidden font-mono text-[11px] leading-relaxed select-text"
+																						>
+																							<div
+																								id="welcome-diff-left-{safeId}"
+																								class="vscode-scrollbar h-full min-w-0 flex-1 overflow-auto bg-[#181818] p-2"
+																								onscroll={(e) => handleScroll(e, `welcome-diff-right-${safeId}`)}
+																							>
+																								<div
+																									class="sticky top-0 z-10 -mx-2 -mt-2 mb-1.5 border-b border-white/5 bg-[#1e1e1e] px-2 py-0.5 text-[8px] font-bold text-white/40 uppercase"
+																								>
+																									Baseline (Old)
+																								</div>
+																								{#each diffRows as row (row.key)}
+																									<div
+																										class="flex min-h-4.5 items-center border-b border-white/5 transition-colors hover:bg-white/5"
+																									>
+																										{#if row.kind === 'hunk'}
+																											<div
+																												class="w-full bg-[#21252b] px-2 py-0.5 font-semibold text-[#5c6370] select-none text-[9px]"
+																											>
+																												{row.content}
+																											</div>
+																										{:else if row.kind === 'remove'}
+																											<div
+																												class="flex h-full w-full items-center bg-[#3a1d1d] px-2 text-[#ff8080]"
+																											>
+																												<span
+																													class="w-8 shrink-0 pr-1 text-right font-mono text-[9px] opacity-30 select-none"
+																													>{row.oldNumber}</span
+																												>
+																												<span class="shrink-0 pr-1.5 opacity-40 select-none">-</span>
+																												<span class="w-full whitespace-pre font-mono"
+																													>{@html renderLineContent(row.content)}</span
+																												>
+																											</div>
+																										{:else if row.kind === 'add'}
+																											<div
+																												class="h-full w-full opacity-25 select-none"
+																												style="background-image: repeating-linear-gradient(45deg, transparent, transparent 5px, rgba(255,255,255,0.03) 5px, rgba(255,255,255,0.03) 10px); min-height: 18px;"
+																											></div>
+																										{:else}
+																											<div
+																												class="flex h-full w-full items-center bg-transparent px-2 opacity-70"
+																											>
+																												<span
+																													class="w-8 shrink-0 pr-1 text-right font-mono text-[9px] opacity-20 select-none"
+																													>{row.oldNumber}</span
+																												>
+																												<span class="w-2.5 shrink-0 select-none"></span>
+																												<span class="w-full whitespace-pre font-mono"
+																													>{@html renderLineContent(row.content)}</span
+																												>
+																											</div>
+																										{/if}
+																									</div>
+																								{/each}
+																							</div>
+
+																							<div class="h-full w-1 shrink-0 border-x border-white/10 bg-black/40"></div>
+
+																							<div
+																								id="welcome-diff-right-{safeId}"
+																								class="vscode-scrollbar h-full min-w-0 flex-1 overflow-auto bg-[#181818] p-2"
+																								onscroll={(e) => handleScroll(e, `welcome-diff-left-${safeId}`)}
+																							>
+																								<div
+																									class="sticky top-0 z-10 -mx-2 -mt-2 mb-1.5 border-b border-white/5 bg-[#1e1e1e] px-2 py-0.5 text-[8px] font-bold text-white/40 uppercase"
+																								>
+																									Changes (New)
+																								</div>
+																								{#each diffRows as row (row.key)}
+																									<div
+																										class="flex min-h-4.5 items-center border-b border-white/5 transition-colors hover:bg-white/5"
+																									>
+																										{#if row.kind === 'hunk'}
+																											<div
+																												class="w-full bg-[#21252b] px-2 py-0.5 font-semibold text-[#5c6370] select-none text-[9px]"
+																											>
+																												{row.content}
+																											</div>
+																										{:else if row.kind === 'add'}
+																											<div
+																												class="flex h-full w-full items-center bg-[#1b2f1c] px-2 text-[#80ff80]"
+																											>
+																												<span
+																													class="w-8 shrink-0 pr-1 text-right font-mono text-[9px] opacity-30 select-none"
+																													>{row.newNumber}</span
+																												>
+																												<span class="shrink-0 pr-1.5 opacity-40 select-none">+</span>
+																												<span class="w-full whitespace-pre font-mono"
+																													>{@html renderLineContent(row.content)}</span
+																												>
+																											</div>
+																										{:else if row.kind === 'remove'}
+																											<div
+																												class="h-full w-full opacity-25 select-none"
+																												style="background-image: repeating-linear-gradient(45deg, transparent, transparent 5px, rgba(255,255,255,0.03) 5px, rgba(255,255,255,0.03) 10px); min-height: 18px;"
+																											></div>
+																										{:else}
+																											<div
+																												class="flex h-full w-full items-center bg-transparent px-2 opacity-70"
+																												>
+																												<span
+																													class="w-8 shrink-0 pr-1 text-right font-mono text-[9px] opacity-20 select-none"
+																													>{row.newNumber}</span
+																												>
+																												<span class="w-2.5 shrink-0 select-none"></span>
+																												<span class="w-full whitespace-pre font-mono"
+																													>{@html renderLineContent(row.content)}</span
+																												>
+																											</div>
+																										{/if}
+																									</div>
+																								{/each}
+																							</div>
+																						</div>
+																					{:else}
+																						<div
+																							class="vscode-scrollbar max-h-[40vh] overflow-x-auto p-2 font-mono text-[11px] leading-relaxed select-text"
+																						>
+																							{#each diffRows as row (row.key)}
+																								<div
+																									class="flex min-h-4.5 border-b border-white/5 transition-colors hover:bg-white/5"
+																								>
+																									{#if row.kind === 'hunk'}
+																										<div
+																											class="w-full bg-[#21252b] px-2 py-0.5 font-mono text-[9px] font-semibold text-[#61afef]/80 select-none"
+																										>
+																											{row.content}
+																										</div>
+																									{:else if row.kind === 'remove'}
+																										<div
+																											class="flex w-full items-center bg-[#3a1d1d] py-0.5 text-[#ff8080]"
+																										>
+																											<span
+																												class="w-8 shrink-0 pr-1.5 text-right font-mono text-[9px] opacity-30 select-none"
+																												>{row.oldNumber}</span
+																											>
+																											<span class="w-8 shrink-0 font-mono text-[9px]"></span>
+																											<span class="pr-1.5 font-mono opacity-40 select-none">-</span>
+																											<span class="font-mono whitespace-pre"
+																												>{@html renderLineContent(row.content)}</span
+																											>
+																										</div>
+																									{:else if row.kind === 'add'}
+																										<div
+																											class="flex w-full items-center bg-[#1b2f1c] py-0.5 text-[#80ff80]"
+																										>
+																											<span class="w-8 shrink-0 font-mono text-[9px]"></span>
+																											<span
+																												class="w-8 shrink-0 pr-1.5 text-right font-mono text-[9px] opacity-30 select-none"
+																												>{row.newNumber}</span
+																											>
+																											<span class="pr-1.5 font-mono opacity-40 select-none">+</span>
+																											<span class="font-mono whitespace-pre"
+																												>{@html renderLineContent(row.content)}</span
+																											>
+																										</div>
+																									{:else}
+																										<div
+																											class="flex w-full items-center bg-transparent py-0.5 opacity-65"
+																										>
+																											<span
+																												class="w-8 shrink-0 pr-1.5 text-right font-mono text-[9px] opacity-20 select-none"
+																												>{row.oldNumber}</span
+																											>
+																											<span
+																												class="w-8 shrink-0 pr-1.5 text-right font-mono text-[9px] opacity-20 select-none"
+																												>{row.newNumber}</span
+																											>
+																											<span class="w-2.5 shrink-0 font-mono text-[9px]"></span>
+																											<span class="font-mono whitespace-pre"
+																												>{@html renderLineContent(row.content)}</span
+																											>
+																										</div>
+																									{/if}
+																								</div>
+																							{/each}
+																						</div>
+																					{/if}
+																				{:else}
+																					<div class="p-3 font-mono text-xs whitespace-pre opacity-50">
+																						{diffContent}
+																					</div>
+																				{/if}
+																			</div>
+																		{/if}
 																	</div>
 																{/each}
 															</div>
@@ -5122,125 +5760,343 @@
 																				? 'btn-primary'
 																				: 'border-base-content/15 btn-outline'} rounded-md text-[10px] font-bold tracking-wider uppercase"
 																		>
+																			{#if isSavedFileDiffLoading(task.id, file)}
+																				<span class="loading loading-spinner loading-xs"></span>
+																			{/if}
 																			{isSavedFileDiffOpen(task.id, file)
-																				? 'Hide Saved Diff'
-																				: 'View Saved Diff'}
+																				? 'Hide Diff'
+																				: 'View Diff'}
 																		</button>
 																	{/if}
 
 																	<!-- Download backups trigger -->
-																	<button
-																		onclick={() => {
-																			if (!task.projectPath) return;
-																			const params = new URLSearchParams({
-																				projectPath: task.projectPath,
-																				file,
-																				...(task.logFolderName
-																					? { logFolder: task.logFolderName }
-																					: { createdAt: String(task.createdAt) })
-																			});
-																			window.open(`/api/log/download?${params}`, '_blank');
-																		}}
-																		class="btn rounded-md text-[10px] font-bold tracking-wider uppercase btn-outline btn-xs"
-																	>
-																		Download Backup
-																	</button>
+																	<div class="flex items-center gap-1">
+																		<button
+																			onclick={() => downloadBackupFile(task, file, 'old')}
+																			class="btn rounded-md text-[10px] font-bold tracking-wider uppercase btn-ghost btn-xs border border-base-content/10"
+																			title="Download Old Version (Before Changes)"
+																		>
+																			Old
+																		</button>
+																		<button
+																			onclick={() => downloadBackupFile(task, file, 'changes')}
+																			class="btn rounded-md text-[10px] font-bold tracking-wider uppercase btn-outline btn-xs"
+																			title="Download Changes Version"
+																		>
+																			Changes
+																		</button>
+																	</div>
 																</div>
 															</div>
 
 															<!-- Expandable inline code-diff view of what has changed -->
-															{#if getSavedFileDiff(task, file) && isSavedFileDiffOpen(task.id, file)}
+															{#if isSavedFileDiffOpen(task.id, file)}
+																{@const diffKey = `${task.id}-${file}`}
+																{@const safeId = diffKey.replace(/[^a-zA-Z0-9_-]/g, '_')}
+																{@const diffContent = getSavedFileDiff(task, file)}
+																{@const viewMode = getSavedDiffViewMode(task.id, file)}
+																{@const diffStats = getDiffStatCounts(diffContent)}
+																{@const diffRows = buildDiffEditorRows(diffContent)}
+
 																<div
-																	class="mt-3 overflow-hidden rounded-lg border border-base-content/10 bg-[#1e1e1e] text-left text-white shadow-inner"
+																	class="mt-3 overflow-hidden rounded-xl border border-white/10 bg-[#181818] text-left text-white shadow-xl"
 																>
+																	<!-- Diff Top Header / Toolbar -->
 																	<div
-																		class="flex items-center justify-between border-b border-base-content/10 bg-base-300 px-3 py-1.5 font-mono text-[10px] font-bold uppercase opacity-65"
+																		class="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-[#21252b] px-3.5 py-2 select-none"
 																	>
-																		<span>Saved Diff Viewer</span>
-																		<span class="font-mono text-[9px] font-bold text-success">
-																			+{getSavedFileDiff(task, file)
-																				.split('\n')
-																				.filter(
-																					(l: string) => l.startsWith('+') && !l.startsWith('+++')
-																				).length} insertions
-																			<span class="font-mono opacity-40">|</span>
-																			<span class="font-mono text-error"
-																				>-{getSavedFileDiff(task, file)
-																					.split('\n')
-																					.filter(
-																						(l: string) => l.startsWith('-') && !l.startsWith('---')
-																					).length} deletions</span
+																		<div class="flex items-center gap-2.5">
+																			<span
+																				class="badge badge-xs border-primary/30 bg-primary/20 font-mono text-[9px] font-bold text-primary"
 																			>
-																		</span>
+																				DIFF
+																			</span>
+																			<span
+																				class="max-w-[280px] truncate font-mono text-[11px] font-semibold text-[#abb2bf]"
+																				title={file}
+																			>
+																				{file}
+																			</span>
+
+																			{#if !isSavedFileDiffLoading(task.id, file) && diffContent && !diffContent.startsWith('__')}
+																				<div class="flex items-center gap-1.5 font-mono text-[10px] font-bold">
+																					<span class="rounded bg-success/20 px-1.5 py-0.5 text-success">
+																						+{diffStats.additions}
+																					</span>
+																					<span class="rounded bg-error/20 px-1.5 py-0.5 text-error">
+																						-{diffStats.deletions}
+																					</span>
+																				</div>
+																			{/if}
+																		</div>
+
+																		<div class="flex items-center gap-1.5">
+																			{#if !isSavedFileDiffLoading(task.id, file) && diffRows.length > 0}
+																				<!-- View mode toggle: Unified vs Split -->
+																				<div class="join rounded-lg border border-white/10 bg-black/40 p-0.5">
+																					<button
+																						onclick={() => setSavedDiffViewMode(task.id, file, 'unified')}
+																						class="join-item btn h-6 min-h-0 px-2 text-[10px] font-bold uppercase transition-all {viewMode === 'unified'
+																							? 'bg-primary text-primary-content shadow-sm'
+																							: 'text-white/60 hover:text-white btn-ghost'}"
+																						title="Unified (Inline) Diff"
+																					>
+																						Unified
+																					</button>
+																					<button
+																						onclick={() => setSavedDiffViewMode(task.id, file, 'split')}
+																						class="join-item btn h-6 min-h-0 px-2 text-[10px] font-bold uppercase transition-all {viewMode === 'split'
+																							? 'bg-primary text-primary-content shadow-sm'
+																							: 'text-white/60 hover:text-white btn-ghost'}"
+																						title="Split (Side-by-Side) Diff"
+																					>
+																						Split
+																					</button>
+																				</div>
+
+																				<!-- Copy Diff Button -->
+																				<button
+																					onclick={() => copySavedDiff(diffKey, diffContent)}
+																					class="btn h-6 min-h-0 rounded-lg border border-white/10 px-2 text-[10px] font-bold text-white/80 hover:bg-white/10 btn-ghost"
+																					title="Copy Raw Diff to Clipboard"
+																				>
+																					{copiedDiffKey === diffKey ? '✓ Copied' : 'Copy Diff'}
+																				</button>
+																			{/if}
+
+																			<!-- Collapse Button -->
+																			<button
+																				onclick={() => toggleSavedFileDiff(task.id, file)}
+																				class="btn btn-circle h-6 w-6 min-h-0 text-white/50 hover:bg-white/10 hover:text-white btn-ghost"
+																				title="Close Diff"
+																			>
+																				✕
+																			</button>
+																		</div>
 																	</div>
-																	<div
-																		class="vscode-scrollbar max-h-[40vh] overflow-x-auto p-2 font-mono text-[11px] leading-relaxed select-text"
-																	>
-																		{#each buildDiffEditorRows(getSavedFileDiff(task, file)) as row (row.key)}
-																			<div class="flex min-h-4.5">
-																				{#if row.kind === 'hunk'}
+
+																	<!-- Body Area -->
+																	{#if isSavedFileDiffLoading(task.id, file)}
+																		<div
+																			class="flex items-center justify-center gap-3 py-10 font-mono text-xs text-base-content/60"
+																		>
+																			<span class="loading loading-spinner loading-sm text-primary"></span>
+																			<span>Calculating differences between backup versions...</span>
+																		</div>
+																	{:else if diffContent === '__NO_CHANGES__' || (!diffContent && !isSavedFileDiffLoading(task.id, file))}
+																		<div class="flex flex-col items-center justify-center gap-2 py-8 text-center text-white/70">
+																			<div
+																				class="flex h-8 w-8 items-center justify-center rounded-full bg-success/20 text-success"
+																			>
+																				✓
+																			</div>
+																			<span class="font-mono text-xs font-semibold text-white/90">
+																				Files are identical
+																			</span>
+																			<span class="text-[11px] text-white/40">
+																				No modifications detected between the old and changes backup versions.
+																			</span>
+																		</div>
+																	{:else if diffContent === '__ERROR__'}
+																		<div class="flex flex-col items-center justify-center gap-1 py-8 text-center text-error">
+																			<span class="font-mono text-xs font-semibold">Failed to load diff</span>
+																			<span class="text-[11px] opacity-70">
+																				Could not compute diff for this backup file.
+																			</span>
+																		</div>
+																	{:else if diffRows.length > 0}
+																		<!-- SPLIT VIEW -->
+																		{#if viewMode === 'split'}
+																			<div
+																				class="flex h-[45vh] max-h-[500px] w-full overflow-hidden font-mono text-[11px] leading-relaxed select-text"
+																			>
+																				<!-- Left Pane: Old/Original -->
+																				<div
+																					id="saved-diff-left-{safeId}"
+																					class="vscode-scrollbar h-full min-w-0 flex-1 overflow-auto bg-[#181818] p-2"
+																					onscroll={(e) => handleScroll(e, `saved-diff-right-${safeId}`)}
+																				>
 																					<div
-																						class="w-full bg-[#2d2d2d] px-3 py-0.5 font-mono text-[9px] font-semibold text-base-content/40 select-none"
+																						class="sticky top-0 z-10 -mx-2 -mt-2 mb-2 border-b border-white/5 bg-[#1e1e1e] px-3 py-1 text-[9px] font-bold text-white/40 uppercase"
 																					>
-																						{row.content}
+																						Baseline (Old Version)
 																					</div>
-																				{:else if row.kind === 'remove'}
+																					{#each diffRows as row (row.key)}
+																						<div
+																							class="flex min-h-4.75 items-center border-b border-white/5 transition-colors hover:bg-white/5"
+																						>
+																							{#if row.kind === 'hunk'}
+																								<div
+																									class="w-full bg-[#21252b] px-3 py-0.5 font-semibold text-[#5c6370] select-none"
+																								>
+																									{row.content}
+																								</div>
+																							{:else if row.kind === 'remove'}
+																								<div
+																									class="flex h-full w-full items-center bg-[#3a1d1d] px-2 text-[#ff8080]"
+																								>
+																									<span
+																										class="w-9 shrink-0 pr-2 text-right font-mono text-[9px] opacity-30 select-none"
+																										>{row.oldNumber}</span
+																									>
+																									<span class="shrink-0 pr-2 opacity-40 select-none">-</span>
+																									<span class="w-full whitespace-pre font-mono"
+																										>{@html renderLineContent(row.content)}</span
+																									>
+																								</div>
+																							{:else if row.kind === 'add'}
+																								<div
+																									class="h-full w-full opacity-25 select-none"
+																									style="background-image: repeating-linear-gradient(45deg, transparent, transparent 5px, rgba(255,255,255,0.03) 5px, rgba(255,255,255,0.03) 10px); min-height: 19px;"
+																								></div>
+																							{:else}
+																								<div
+																									class="flex h-full w-full items-center bg-transparent px-2 opacity-70"
+																								>
+																									<span
+																										class="w-9 shrink-0 pr-2 text-right font-mono text-[9px] opacity-20 select-none"
+																										>{row.oldNumber}</span
+																									>
+																									<span class="w-3 shrink-0 select-none"></span>
+																									<span class="w-full whitespace-pre font-mono"
+																										>{@html renderLineContent(row.content)}</span
+																									>
+																								</div>
+																							{/if}
+																						</div>
+																					{/each}
+																				</div>
+
+																				<!-- Center divider -->
+																				<div class="h-full w-1 shrink-0 border-x border-white/10 bg-black/40"></div>
+
+																				<!-- Right Pane: Changes/New -->
+																				<div
+																					id="saved-diff-right-{safeId}"
+																					class="vscode-scrollbar h-full min-w-0 flex-1 overflow-auto bg-[#181818] p-2"
+																					onscroll={(e) => handleScroll(e, `saved-diff-left-${safeId}`)}
+																				>
 																					<div
-																						class="flex w-full items-center bg-[#3a1d1d] py-0.5 text-[#ff8080]"
+																						class="sticky top-0 z-10 -mx-2 -mt-2 mb-2 border-b border-white/5 bg-[#1e1e1e] px-3 py-1 text-[9px] font-bold text-white/40 uppercase"
 																					>
-																						<span
-																							class="w-8 shrink-0 pr-2 text-right font-mono text-[9px] opacity-30 select-none"
-																							>{row.oldNumber}</span
-																						>
-																						<span class="w-8 shrink-0 font-mono text-[9px]"></span>
-																						<span class="pr-2 font-mono opacity-40 select-none"
-																							>-</span
-																						>
-																						<span class="font-mono whitespace-pre"
-																							>{row.content}</span
-																						>
+																						Changes (New Version)
 																					</div>
-																				{:else if row.kind === 'add'}
-																					<div
-																						class="flex w-full items-center bg-[#1b2f1c] py-0.5 text-[#80ff80]"
-																					>
-																						<span class="w-8 shrink-0 font-mono text-[9px]"></span>
-																						<span
-																							class="w-8 shrink-0 pr-2 text-right font-mono text-[9px] opacity-30 select-none"
-																							>{row.newNumber}</span
+																					{#each diffRows as row (row.key)}
+																						<div
+																							class="flex min-h-4.75 items-center border-b border-white/5 transition-colors hover:bg-white/5"
 																						>
-																						<span class="pr-2 font-mono opacity-40 select-none"
-																							>+</span
-																						>
-																						<span class="font-mono whitespace-pre"
-																							>{row.content}</span
-																						>
-																					</div>
-																				{:else}
-																					<div
-																						class="flex w-full items-center bg-transparent py-0.5 opacity-60"
-																					>
-																						<span
-																							class="w-8 shrink-0 pr-2 text-right font-mono text-[9px] opacity-20 select-none"
-																							>{row.oldNumber}</span
-																						>
-																						<span
-																							class="w-8 shrink-0 pr-2 text-right font-mono text-[9px] opacity-20 select-none"
-																							>{row.newNumber}</span
-																						>
-																						<span class="w-3 shrink-0 font-mono text-[9px]"></span>
-																						<span class="font-mono whitespace-pre"
-																							>{row.content}</span
-																						>
-																					</div>
-																				{/if}
+																							{#if row.kind === 'hunk'}
+																								<div
+																									class="w-full bg-[#21252b] px-3 py-0.5 font-semibold text-[#5c6370] select-none"
+																								>
+																									{row.content}
+																								</div>
+																							{:else if row.kind === 'add'}
+																								<div
+																									class="flex h-full w-full items-center bg-[#1b2f1c] px-2 text-[#80ff80]"
+																								>
+																									<span
+																										class="w-9 shrink-0 pr-2 text-right font-mono text-[9px] opacity-30 select-none"
+																										>{row.newNumber}</span
+																									>
+																									<span class="shrink-0 pr-2 opacity-40 select-none">+</span>
+																									<span class="w-full whitespace-pre font-mono"
+																										>{@html renderLineContent(row.content)}</span
+																									>
+																								</div>
+																							{:else if row.kind === 'remove'}
+																								<div
+																									class="h-full w-full opacity-25 select-none"
+																									style="background-image: repeating-linear-gradient(45deg, transparent, transparent 5px, rgba(255,255,255,0.03) 5px, rgba(255,255,255,0.03) 10px); min-height: 19px;"
+																								></div>
+																							{:else}
+																								<div
+																									class="flex h-full w-full items-center bg-transparent px-2 opacity-70"
+																								>
+																									<span
+																										class="w-9 shrink-0 pr-2 text-right font-mono text-[9px] opacity-20 select-none"
+																										>{row.newNumber}</span
+																									>
+																									<span class="w-3 shrink-0 select-none"></span>
+																									<span class="w-full whitespace-pre font-mono"
+																										>{@html renderLineContent(row.content)}</span
+																									>
+																								</div>
+																							{/if}
+																						</div>
+																					{/each}
+																				</div>
 																			</div>
 																		{:else}
-																			<div class="p-4 whitespace-pre font-mono text-xs opacity-40">
-																				{getSavedFileDiff(task, file)}
+																			<!-- UNIFIED VIEW -->
+																			<div
+																				class="vscode-scrollbar max-h-[50vh] overflow-x-auto p-2 font-mono text-[11px] leading-relaxed select-text"
+																			>
+																				{#each diffRows as row (row.key)}
+																					<div
+																						class="flex min-h-4.75 border-b border-white/5 transition-colors hover:bg-white/5"
+																					>
+																						{#if row.kind === 'hunk'}
+																							<div
+																								class="w-full bg-[#21252b] px-3 py-0.5 font-mono text-[9px] font-semibold text-[#61afef]/80 select-none"
+																							>
+																								{row.content}
+																							</div>
+																						{:else if row.kind === 'remove'}
+																							<div
+																								class="flex w-full items-center bg-[#3a1d1d] py-0.5 text-[#ff8080]"
+																							>
+																								<span
+																									class="w-9 shrink-0 pr-2 text-right font-mono text-[9px] opacity-30 select-none"
+																									>{row.oldNumber}</span
+																								>
+																								<span class="w-9 shrink-0 font-mono text-[9px]"></span>
+																								<span class="pr-2 font-mono opacity-40 select-none">-</span>
+																								<span class="font-mono whitespace-pre"
+																									>{@html renderLineContent(row.content)}</span
+																								>
+																							</div>
+																						{:else if row.kind === 'add'}
+																							<div
+																								class="flex w-full items-center bg-[#1b2f1c] py-0.5 text-[#80ff80]"
+																							>
+																								<span class="w-9 shrink-0 font-mono text-[9px]"></span>
+																								<span
+																									class="w-9 shrink-0 pr-2 text-right font-mono text-[9px] opacity-30 select-none"
+																									>{row.newNumber}</span
+																								>
+																								<span class="pr-2 font-mono opacity-40 select-none">+</span>
+																								<span class="font-mono whitespace-pre"
+																									>{@html renderLineContent(row.content)}</span
+																								>
+																							</div>
+																						{:else}
+																							<div
+																								class="flex w-full items-center bg-transparent py-0.5 opacity-65"
+																							>
+																								<span
+																									class="w-9 shrink-0 pr-2 text-right font-mono text-[9px] opacity-20 select-none"
+																									>{row.oldNumber}</span
+																								>
+																								<span
+																									class="w-9 shrink-0 pr-2 text-right font-mono text-[9px] opacity-20 select-none"
+																									>{row.newNumber}</span
+																								>
+																								<span class="w-3 shrink-0 font-mono text-[9px]"></span>
+																								<span class="font-mono whitespace-pre"
+																									>{@html renderLineContent(row.content)}</span
+																								>
+																							</div>
+																						{/if}
+																					</div>
+																				{/each}
 																			</div>
-																		{/each}
-																	</div>
+																		{/if}
+																	{:else}
+																		<div class="p-4 font-mono text-xs whitespace-pre opacity-50">
+																			{diffContent}
+																		</div>
+																	{/if}
 																</div>
 															{/if}
 														</div>
@@ -5309,7 +6165,7 @@
 		{watcherStatus}
 		{successMessage}
 		{errorMessage}
-		onSync={syncWithGit}
+		onSync={() => syncWithGit(true)}
 		onOpenSettings={() => (showSettingsModal = true)}
 	/>
 </div>
@@ -5371,3 +6227,17 @@
 
 <!-- Integration of system config popups -->
 <SettingsModal bind:open={showSettingsModal} />
+
+<!-- Modern In-App Directory Explorer Modal -->
+<FolderPickerModal
+	isOpen={showFolderPickerModal}
+	initialPath={folderPickerTargetDir}
+	{recentProjects}
+	title={folderPickerTarget === 'project'
+		? 'Select Project Workspace'
+		: folderPickerTarget === 'clone-source'
+			? 'Select Clone Source Folder'
+			: 'Select Clone Destination Folder'}
+	onSelect={handleFolderPicked}
+	onClose={() => (showFolderPickerModal = false)}
+/>

@@ -14,24 +14,82 @@ export const GET: RequestHandler = async ({ url }) => {
 			targetPath = path.join(os.homedir(), targetPath.slice(1));
 		}
 
-		// List only directories
-		const entries = fs.readdirSync(targetPath, { withFileTypes: true });
-		const directories = entries
-			.filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
-			.map((entry) => entry.name)
-			.sort((a, b) => a.localeCompare(b));
+		// Windows drive root fix: D: -> D:\
+		if (process.platform === 'win32' && /^[a-zA-Z]:$/.test(targetPath)) {
+			targetPath = targetPath + '\\';
+		}
+
+		const resolvedPath = path.resolve(targetPath);
+
+		if (!fs.existsSync(resolvedPath)) {
+			return json(
+				{
+					success: false,
+					error: 'Folder does not exist',
+					currentPath: resolvedPath
+				},
+				{ status: 404 }
+			);
+		}
+
+		// List only directories safely
+		const entries = fs.readdirSync(resolvedPath, { withFileTypes: true });
+		const dirDetails = entries
+			.filter((entry) => {
+				try {
+					return entry.isDirectory() && !entry.name.startsWith('.');
+				} catch {
+					return false;
+				}
+			})
+			.map((entry) => {
+				let isGit = false;
+				try {
+					if (fs.existsSync(path.join(resolvedPath, entry.name, '.git'))) {
+						isGit = true;
+					}
+				} catch {
+					isGit = false;
+				}
+				return {
+					name: entry.name,
+					isGit
+				};
+			})
+			.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+
+		const drives =
+			process.platform === 'win32'
+				? 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+						.split('')
+						.map((d) => `${d}:\\`)
+						.filter((d) => {
+							try {
+								return fs.existsSync(d);
+							} catch {
+								return false;
+							}
+						})
+				: [];
+
+		const isGitRepo = fs.existsSync(path.join(resolvedPath, '.git'));
+		const parent = path.dirname(resolvedPath);
+		const parentPath = parent !== resolvedPath ? parent : null;
 
 		return json({
 			success: true,
-			currentPath: path.resolve(targetPath),
-			parentPath: path.dirname(path.resolve(targetPath)),
-			directories,
+			currentPath: resolvedPath,
+			parentPath,
+			directories: dirDetails.map((d) => d.name),
+			dirDetails,
+			drives,
+			isGit: isGitRepo,
 			sep: path.sep // Return OS separator (\ for win, / for others)
 		});
-	} catch {
+	} catch (error) {
 		return json({
 			success: false,
-			error: 'Access Denied or Folder Not Found',
+			error: (error as Error).message || 'Access Denied or Folder Not Found',
 			currentPath: targetPath
 		});
 	}

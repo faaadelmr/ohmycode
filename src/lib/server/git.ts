@@ -1,4 +1,7 @@
 import { execFileSync, type ExecFileSyncOptions } from 'child_process';
+import fs from 'fs';
+import path from 'path';
+import os from 'os';
 
 type GitExecOptions = {
 	env?: NodeJS.ProcessEnv;
@@ -117,4 +120,59 @@ export function commit(
 	const args = ['commit', '--no-verify', '-F', messageFile];
 	if (files.length > 0) args.push('--', ...files);
 	return runGit(projectPath, args, { env });
+}
+
+export function getFileAtRef(
+	projectPath: string,
+	ref: string,
+	relativeFile: string
+): string | null {
+	try {
+		const gitPath = relativeFile.replace(/\\/g, '/');
+		return runGit(projectPath, ['show', `${ref}:${gitPath}`]);
+	} catch {
+		return null;
+	}
+}
+
+let emptyTempPath: string | null = null;
+function getEmptyTempFile(): string {
+	if (!emptyTempPath || !fs.existsSync(emptyTempPath)) {
+		emptyTempPath = path.join(os.tmpdir(), 'ohmycode_empty_base.tmp');
+		if (!fs.existsSync(emptyTempPath)) {
+			fs.writeFileSync(emptyTempPath, '', 'utf8');
+		}
+	}
+	return emptyTempPath;
+}
+
+export function computeFilesDiff(
+	oldPath: string,
+	newPath: string
+): string {
+	const oldExists = Boolean(oldPath && fs.existsSync(oldPath));
+	const newExists = Boolean(newPath && fs.existsSync(newPath));
+
+	if (!oldExists && !newExists) return '';
+
+	const safeOld = oldExists ? oldPath : getEmptyTempFile();
+	const safeNew = newExists ? newPath : getEmptyTempFile();
+
+	const args = ['diff', '--no-index', '--strip-trailing-cr', '-U3', '--', safeOld, safeNew];
+
+	let diffOutput = '';
+	try {
+		diffOutput = runGlobalGit(args);
+	} catch (err: unknown) {
+		const execError = err as { stdout?: string | Buffer; stderr?: string | Buffer };
+		if (execError && typeof execError.stdout === 'string') {
+			diffOutput = execError.stdout;
+		} else if (execError && Buffer.isBuffer(execError.stdout)) {
+			diffOutput = execError.stdout.toString('utf8');
+		} else if (execError?.stderr) {
+			console.error('Git diff error:', execError.stderr.toString());
+		}
+	}
+
+	return diffOutput;
 }

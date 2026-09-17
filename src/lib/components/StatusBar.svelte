@@ -50,8 +50,9 @@
 
 		<button
 			onclick={() => onSync?.()}
-			class="flex h-full cursor-pointer items-center gap-1 px-2 font-semibold transition-colors hover:bg-white/10"
+			class="flex h-full cursor-pointer items-center gap-1 px-2 font-semibold transition-colors hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-75"
 			title="Synchronize local changes"
+			disabled={isSyncing}
 		>
 			<svg
 				xmlns="http://www.w3.org/2000/svg"
@@ -64,7 +65,7 @@
 				class={isSyncing ? 'animate-spin' : ''}
 				><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67" /></svg
 			>
-			Sync changes
+			<span>{isSyncing ? 'Syncing...' : 'Sync changes'}</span>
 		</button>
 
 		<div class="opacity-50">|</div>
