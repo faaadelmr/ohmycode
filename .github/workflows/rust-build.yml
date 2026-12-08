@@ -1,0 +1,136 @@
+name: Rust Desktop Build & Check
+
+on:
+  push:
+    branches: ["main", "master", "**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Lint, Clippy & Unit Tests
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libgtk-3-dev \
+            libssl-dev
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Install frontend dependencies & build static assets
+        env:
+          TAURI_BUILD: "1"
+        run: |
+          npm install
+          npm run build
+
+      - name: Generate Tauri multi-OS icons
+        run: npx --yes @tauri-apps/cli@^2 icon bin/ohmycode_logo.png --output rust/icons
+
+      - name: Check formatting (advisory)
+        continue-on-error: true
+        run: cargo fmt --manifest-path rust/Cargo.toml --check
+
+      - name: Run Clippy
+        run: cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path rust/Cargo.toml
+
+  build:
+    name: Build Installer (${{ matrix.platform }})
+    needs: check
+    fail-fast: false
+    strategy:
+      matrix:
+        include:
+          - platform: windows-x64
+            os: windows-latest
+          - platform: linux-x64
+            os: ubuntu-22.04
+          - platform: macos-arm64
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libgtk-3-dev \
+            libssl-dev
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Install frontend dependencies & build static assets
+        env:
+          TAURI_BUILD: "1"
+        run: |
+          npm install
+          npm run build
+
+      - name: Generate Tauri multi-OS icons
+        run: npx --yes @tauri-apps/cli@^2 icon bin/ohmycode_logo.png --output rust/icons
+
+      - name: Build Tauri v2 desktop bundle
+        working-directory: rust
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npx --yes @tauri-apps/cli@^2 build
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ohmycode-${{ matrix.platform }}
+          if-no-files-found: warn
+          path: |
+            rust/target/release/bundle/msi/*.msi
+            rust/target/release/bundle/nsis/*.exe
+            rust/target/release/bundle/deb/*.deb
+            rust/target/release/bundle/appimage/*.AppImage
+            rust/target/release/bundle/dmg/*.dmg

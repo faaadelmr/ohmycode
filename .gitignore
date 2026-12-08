@@ -21,3 +21,11 @@ Thumbs.db
 # Vite
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
+
+.agent
+
+# Rust / Tauri build outputs
+rust/target
+rust/frontend-dist/*
+!rust/frontend-dist/.gitkeep
+!rust/frontend-dist/index.html
