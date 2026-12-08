@@ -67,8 +67,8 @@ jobs:
   build:
     name: Build Installer (${{ matrix.platform }})
     needs: check
-    fail-fast: false
     strategy:
+      fail-fast: false
       matrix:
         include:
           - platform: windows-x64
