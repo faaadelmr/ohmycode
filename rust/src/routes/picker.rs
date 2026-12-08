@@ -77,7 +77,7 @@ pub async fn get_picker(Query(query): Query<PickerQuery>) -> (StatusCode, Json<V
         dir_details.push((name, is_git));
     }
 
-    dir_details.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    dir_details.sort_by_key(|a| a.0.to_lowercase());
 
     let directories: Vec<String> = dir_details.iter().map(|(n, _)| n.clone()).collect();
     let dir_details_json: Vec<Value> = dir_details
