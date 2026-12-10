@@ -129,8 +129,43 @@ jobs:
           name: ohmycode-${{ matrix.platform }}
           if-no-files-found: warn
           path: |
+            rust/target/release/ohmycode.exe
             rust/target/release/bundle/msi/*.msi
             rust/target/release/bundle/nsis/*.exe
             rust/target/release/bundle/deb/*.deb
             rust/target/release/bundle/appimage/*.AppImage
             rust/target/release/bundle/dmg/*.dmg
+
+  release:
+    name: Publish Rolling GitHub Release
+    needs: build
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+
+      - name: Collect release files
+        run: |
+          mkdir -p dist-release
+          find release-assets -type f -exec cp {} dist-release/ \;
+          ls -lh dist-release
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-dev
+          name: ohmycode (Latest Rust Desktop Build)
+          prerelease: true
+          body: |
+            Automated multi-OS Rust + Tauri v2 desktop build from commit `${{ github.sha }}`.
+
+            Includes:
+            - **Windows**: Portable `ohmycode.exe`, NSIS installer (`.exe`), and MSI installer (`.msi`)
+            - **Linux**: `.deb` and `.AppImage`
+            - **macOS**: `.dmg`
+          files: dist-release/*
